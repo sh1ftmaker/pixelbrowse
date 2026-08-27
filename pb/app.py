@@ -8,7 +8,7 @@ Keys (normal mode)
   i insert (focus first field) · Esc leave insert/hints/find · m bookmark · M bookmarks
   v video: play/pause + audio · , . seek ∓10s · s screenshot (PNG) · y yank URL (OSC52)
   : command line · ? help · q quit
-Mouse: click, wheel, right-click = back.
+Mouse/touch: tap = click, drag = scroll, wheel, right-click = back  (:mouse shows whether events arrive)
 """
 from __future__ import annotations
 
@@ -70,6 +70,10 @@ class App:
         self.help_visible = False
         self.kitty_id = 1
         self.start_urls = urls
+        self.press: tuple | None = None
+        self.dragged = 0
+        self.last_mouse = None
+        self.mouse_debug = False
 
     # ------------------------------------------------------------ helpers
     def say(self, msg: str, secs: float = 3.0) -> None:
@@ -511,17 +515,38 @@ class App:
         return True
 
     def handle_mouse(self, ev: tui.Mouse) -> bool:
+        self.last_mouse = ev
+        if self.mouse_debug:
+            self.say(f"mouse {ev.kind} b{ev.button} @ col {ev.col} row {ev.row}", 4)
         if ev.kind == "wheel_down":
             self.tab.scroll_by(3)
         elif ev.kind == "wheel_up":
             self.tab.scroll_by(-3)
-        elif ev.kind == "press" and 1 <= ev.row <= self.page_rows():
-            if ev.button == 1:
+        elif ev.kind == "press":
+            # remember where the press started; the click happens on release so a
+            # touch-drag can scroll instead of mis-clicking
+            self.press = (ev.col, ev.row, ev.button, time.time())
+            self.dragged = 0
+            return True
+        elif ev.kind == "drag" and self.press is not None:
+            dy = ev.row - self.press[1]
+            if dy != 0:
+                self.tab.scroll_by(-dy)          # content follows the finger
+                self.press = (self.press[0], ev.row, self.press[2], self.press[3])
+                self.dragged += abs(dy)
+        elif ev.kind == "release" and self.press is not None:
+            col, row, button, t0 = self.press
+            self.press = None
+            if self.dragged:
+                return True
+            if not (1 <= row <= self.page_rows()):
+                return True
+            if button == 1 or (button == 0 and ev.button in (0, 1)):
                 if self.mode == "hint":
                     self.mode = "normal"
-                self.tab.click_cell(ev.col, ev.row - 1)
+                self.tab.click_cell(col, row - 1)
                 self.tab.settle(0.2)
-            elif ev.button == 3:
+            elif button == 3:
                 self.tab.back()
         else:
             return True
@@ -558,7 +583,7 @@ class App:
 
     # ------------------------------------------------------------ commands
     COMMANDS = ["open", "tab", "tabs", "close", "quit", "q", "bookmarks", "history", "zoom", "gfx", "reader", "dark",
-                "help", "video", "audio", "seek", "cell", "fps", "back", "forward", "reload", "session", "hl"]
+                "help", "video", "audio", "seek", "cell", "fps", "back", "forward", "reload", "session", "hl", "mouse"]
 
     def complete_cmd(self, text: str) -> list[str]:
         if " " in text:
@@ -600,6 +625,11 @@ class App:
                 self.say(f"gfx {arg}" + (" — if the page goes black, use :gfx half" if arg != "half" else ""), 6)
             else:
                 self.say(f"gfx is {self.gfx_mode}; detected {self.detected_mode}. usage: gfx half|kitty|sixel|iterm|auto", 8)
+        elif name == "mouse":
+            self.mouse_debug = not self.mouse_debug
+            lm = self.last_mouse
+            self.say(("mouse debug on — " if self.mouse_debug else "mouse debug off — ") +
+                     (f"last event: {lm.kind} b{lm.button} @ {lm.col},{lm.row}" if lm else "no mouse events received yet"), 8)
         elif name == "hl":
             engine.Frame.strip_highlights = not engine.Frame.strip_highlights
             self.say("highlight stripping " + ("on" if engine.Frame.strip_highlights else "off"))

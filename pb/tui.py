@@ -141,6 +141,21 @@ def _decode_char(buf: bytes, i: int) -> tuple[str | None, int]:
         return buf[i:i + 1].decode("latin-1"), i + 1
 
 
+def _x10_mouse(b: int, x: int, y: int) -> "Mouse":
+    """Decode an X10-style button code (shared by X10 and URXVT encodings)."""
+    shift, malt, ctrl = bool(b & 4), bool(b & 8), bool(b & 16)
+    low = b & 3
+    if b & 64:
+        kind, button = ("wheel_up" if low == 0 else "wheel_down"), 0
+    elif b & 32:
+        kind, button = ("move" if low == 3 else "drag"), (0 if low == 3 else low + 1)
+    elif low == 3:
+        kind, button = "release", 0
+    else:
+        kind, button = "press", low + 1
+    return Mouse(kind, button, max(0, x - 1), max(0, y - 1), ctrl=ctrl, alt=malt, shift=shift)
+
+
 def _parse_csi(buf: bytes, i: int, alt: bool) -> tuple[Event | None, int] | None:
     """Parse a CSI sequence starting at buf[i] == '['.  Returns
     (event_or_None, next_index), or None if the sequence is incomplete."""
@@ -170,6 +185,9 @@ def _parse_csi(buf: bytes, i: int, alt: bool) -> tuple[Event | None, int] | None
     j += 1
     nums = [int(p) if p.isdigit() else 0 for p in params.split(b";")] if params else []
 
+    if private == b"" and final == "M" and len(nums) == 3 and nums[0] >= 32:  # URXVT (1015) mouse
+        b, x, y = nums[0] - 32, nums[1], nums[2]
+        return _x10_mouse(b, x, y), j
     if private == b"<" and final in "Mm":  # SGR mouse
         if len(nums) < 3:
             return None, j
@@ -247,6 +265,14 @@ def parse_events(buf: bytes) -> tuple[list[Event], bytes]:
         if i + 1 >= n:
             break  # lone ESC at end: incomplete (caller resolves with timeout)
         nb = buf[i + 1]
+        if nb == ord("[") and i + 2 < n and buf[i + 2] == ord("M"):
+            # classic X10 mouse: ESC [ M Cb Cx Cy (each + 32); Cx/Cy may be UTF-8 for > 95
+            if i + 5 >= n:
+                break
+            cb, cx, cy = buf[i + 3] - 32, buf[i + 4] - 32, buf[i + 5] - 32
+            events.append(_x10_mouse(cb, cx, cy))
+            i += 6
+            continue
         if nb == ord("["):
             r = _parse_csi(buf, i + 1, alt=False)
             if r is None:
@@ -291,12 +317,12 @@ def parse_events(buf: bytes) -> tuple[list[Event], bytes]:
 _ENTER = (
     "\x1b[?1049h"        # alternate screen
     "\x1b[?25l"          # hide cursor
-    "\x1b[?1000;1002;1006h"  # mouse press/release, drag, SGR encoding
+    "\x1b[?1000;1002;1015;1006h"  # mouse press/release, drag; URXVT then SGR encoding (last wins where supported)
     "\x1b[?1004h"        # focus events
     "\x1b[?2004h"        # bracketed paste
 )
 _LEAVE = (
-    "\x1b[?2004l\x1b[?1004l\x1b[?1000;1002;1006l"
+    "\x1b[?2004l\x1b[?1004l\x1b[?1000;1002;1015;1006l"
     "\x1b[0m\x1b[?25h\x1b[?1049l"
 )
 
