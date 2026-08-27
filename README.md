@@ -1,5 +1,7 @@
 # pixelbrowse — a real web browser in your terminal
 
+![pixelbrowse rendering Wikipedia in a terminal](screenshots/hero.png)
+
 Headless Chromium renders the page; the terminal shows it as truecolor half-block
 pixels with **every word placed as real, legible terminal text** on top. Vim-style
 keys, link hints, tabs, find, reader/dark modes, forms, mouse, video with audio.
@@ -8,6 +10,8 @@ keys, link hints, tabs, find, reader/dark modes, forms, mouse, video with audio.
     ./pixelbrowse                       # start page (bookmarks + history)
     ./pixelbrowse news.ycombinator.com  # one tab per URL; bare words = DuckDuckGo search
     ./pixelbrowse --restore             # reopen last session
+
+Link hints (`f`):
 
 ![hn](screenshots/hn-hints.png)
 
