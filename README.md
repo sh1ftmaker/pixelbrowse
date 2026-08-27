@@ -42,11 +42,14 @@ reach pixelbrowse instead.
    terminal, default 8×16). Every element in every frame and shadow root is forced to Liberation Mono at a
    size measured in-page with `canvas.measureText` so one glyph = one cell. The browser lays the page out on
    the terminal grid, so text never drifts or fuses.
-2. **Pixels.** A screenshot with all text made transparent → `▀` half-blocks (2 px per cell). In video mode
-   frames come from CDP `Page.startScreencast` instead (≈10–15 fps).
-3. **Text.** A DOM pass measures each word with `Range.getClientRects`, drops clipped/occluded words via
-   `elementFromPoint`, and writes real characters with the CSS colour (contrast-corrected against the sampled
-   background). Links underlined, headings bold, form fields drawn with their values.
+2. **Pixels.** Page text is kept invisible (`-webkit-text-fill-color: transparent`, so computed colours stay
+   readable) and frames come from CDP `Page.startScreencast` → `▀` half-blocks (2 px per cell). Frames only
+   arrive when Chromium repaints; after input we nudge it. Idle frame ≈ 20 ms, scroll ≈ 75 ms, video ≈ 25 fps.
+3. **Text.** A DOM pass measures each word with `Range.getClientRects`, drops clipped/occluded words via one
+   `elementFromPoint` per text line, and writes real characters with the CSS colour (contrast-corrected against the sampled
+   background). Links underlined, headings bold, form fields drawn with their values. A MutationObserver
+   marks the DOM dirty; on clean DOM the layout pass is cached (one viewport of margin) so scrolling is a
+   coordinate shift, and the result crosses CDP as compact arrays + a colour palette.
 4. **Terminal.** Differential painter (only changed cells are written, wrapped in synchronized-output
    `CSI ?2026`), SGR mouse, bracketed paste, OSC 52 clipboard, tmux passthrough. Kitty / sixel / iTerm2
    backends exist for terminals that can show real pixels but are **opt-in** (`--gfx kitty`, `:gfx auto`) —

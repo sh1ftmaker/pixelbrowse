@@ -70,6 +70,9 @@ class App:
         self.help_visible = False
         self.kitty_id = 1
         self.start_urls = urls
+        self.cast = None
+        self.cast_tab = None
+        self.last_nudge = 0.0
         self.press: tuple | None = None
         self.dragged = 0
         self.last_mouse = None
@@ -167,9 +170,9 @@ class App:
             live.video_control(self.tab.page, "play")
         except Exception:
             pass
-        cast = live.Screencast(self.tab.page, self.cols * engine.CELL_W, self.page_rows() * engine.CELL_H,
-                               fps_cap=self.args.fps)
-        cast.start()
+        cast = self.ensure_cast()
+        if cast is None:
+            self.say("screencast unavailable"); return
         self.video.cast = cast
         self.video.on = True
         if not self.args.no_audio:
@@ -183,11 +186,6 @@ class App:
         self.say("video: playing (v pause, , . seek)")
 
     def leave_video(self) -> None:
-        if self.video.cast is not None:
-            try:
-                self.video.cast.stop()
-            except Exception:
-                pass
         if self.video.audio is not None:
             try:
                 self.video.audio.stop()
@@ -215,6 +213,47 @@ class App:
                     pass
 
     # ------------------------------------------------------------ rendering
+    # ---- screencast as the pixel source for every frame (cheap, damage-driven)
+    def ensure_cast(self):
+        from . import live
+        if self.cast_tab is not self.tab or self.cast is None:
+            self.drop_cast()
+            try:
+                self.cast = live.Screencast(self.tab.page, self.cols * engine.CELL_W, self.page_rows() * engine.CELL_H,
+                                            fps_cap=max(15, self.args.fps), fmt="jpeg", quality=80)
+                self.cast.start()
+                self.cast_tab = self.tab
+            except Exception:
+                self.cast = None
+        return self.cast
+
+    def drop_cast(self):
+        if self.cast is not None:
+            try:
+                self.cast.stop()
+            except Exception:
+                pass
+        self.cast = None; self.cast_tab = None
+
+    def fresh_pixels(self, wait: float = 0.15):
+        """Latest screencast frame; nudge Chromium and pump briefly so a frame
+        reflecting the newest state arrives.  Falls back to a screenshot."""
+        cast = self.ensure_cast()
+        if cast is None:
+            return None
+        try:
+            cast.nudge()
+            got = cast.wait(wait) or cast.latest()
+        except Exception:
+            got = None
+        if not got:
+            return None
+        img = got[0]
+        want = (self.cols * engine.CELL_W, self.page_rows() * engine.CELL_H)
+        if img.size != want:
+            img = img.resize(want)
+        return img
+
     def build_frame(self) -> engine.Frame:
         rows = self.page_rows()
         no_bg = self.gfx_mode == "kitty"
@@ -252,7 +291,18 @@ class App:
                     self.video.audio = None
                     self.say(f"audio off: {str(e)[:50]}")
             return f
-        return self.tab.render(self.cols, rows, halfblock_rows=gfx.halfblock_rows, no_bg=no_bg)
+        # nudge Chromium only when something may have changed; otherwise reuse the newest frame
+        need_fresh = self.dirty or self.tab.loading or time.time() - self.last_nudge > 1.0
+        if need_fresh:
+            img = self.fresh_pixels(); self.last_nudge = time.time()
+        else:
+            got = self.cast.latest() if self.cast is not None else None
+            img = got[0] if got else None
+            if img is not None:
+                want = (self.cols * engine.CELL_W, rows * engine.CELL_H)
+                if img.size != want:
+                    img = img.resize(want)
+        return self.tab.render(self.cols, rows, image=img, halfblock_rows=gfx.halfblock_rows, no_bg=no_bg)
 
     def status_cells(self, f: engine.Frame) -> list[tuple]:
         tabs = self.eng.tabs
@@ -386,6 +436,7 @@ class App:
         if isinstance(ev, tui.Resize):
             self.cols, self.rows = ev.cols, ev.rows
             self.eng.resize(self.cols, self.page_rows())
+            self.drop_cast()
             self.painter.invalidate(); self.dirty = True
             return True
         if isinstance(ev, tui.Paste):
@@ -576,7 +627,9 @@ class App:
             return
         path = os.path.expanduser(f"~/pixelbrowse-{int(time.time())}.png")
         try:
+            engine.Tab.hide_text = False; self.tab.normalize()
             self.tab.page.screenshot(path=path)
+            engine.Tab.hide_text = True; self.tab.normalize()
             self.say(f"saved {path}")
         except Exception as e:
             self.say(f"screenshot failed: {e}")
@@ -687,7 +740,7 @@ class App:
                         self.store.add_history(self.tab.url, self.tab.title)
                         term.set_title((self.tab.title or self.tab.url)[:60] + " — pixelbrowse")
                     now = time.time()
-                    interval = (1.0 / max(1, self.args.fps)) if self.video.on else (0.25 if self.tab.loading else 1.5)
+                    interval = (1.0 / max(1, self.args.fps)) if self.video.on else (0.25 if self.tab.loading else 1.0)
                     if self.dirty or now - last_paint >= interval or (self.message and now < self.message_until + 0.1):
                         self.draw(); last_paint = time.time()
                     if self.video.on and self.video.cast is not None:

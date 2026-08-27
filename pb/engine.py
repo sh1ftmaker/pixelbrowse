@@ -23,7 +23,28 @@ CELL_W, CELL_H = 8, 16  # updated from terminal caps at startup
 
 # --------------------------------------------------------------------------- JS
 NORMALIZE_JS = r"""
-([cw, ch]) => {
+([cw, ch, hideText, hideHl]) => {
+  // dirty tracking: a MutationObserver flips __pbDirty; we clear it after a pass
+  if (!window.__pbObs) {
+    window.__pbDirty = true;
+    window.__pbObs = new MutationObserver(muts => {
+      for (const m of muts) {
+        if (m.type === 'attributes' && m.attributeName && m.attributeName.startsWith('data-pb')) continue;
+        if (m.target && m.target.id === '__pb_font') continue;
+        window.__pbDirty = true; return;
+      }
+    });
+    window.__pbObs.observe(document.documentElement, {childList: true, subtree: true, attributes: true, characterData: true});
+  }
+  // persistent layer styles (hide text / inline highlights) — cheap to (re)assert every call
+  let hs = document.getElementById('__pb_hide');
+  if (!hs) { hs = document.createElement('style'); hs.id = '__pb_hide'; (document.head || document.documentElement).appendChild(hs); }
+  // -webkit-text-fill-color hides glyphs while computed `color` stays readable for the extractor
+  const hideCss = (hideText ? `*:not(svg):not(svg *){-webkit-text-fill-color:transparent !important;text-shadow:none !important;text-decoration-color:transparent !important;caret-color:transparent !important;-webkit-text-stroke:0 !important} ::placeholder{-webkit-text-fill-color:transparent !important}` : '')
+                + (hideHl ? `[data-pb-hl]{background:transparent !important;box-shadow:none !important}` : '');
+  if (hs.textContent !== hideCss) hs.textContent = hideCss;
+  if (!window.__pbDirty && document.getElementById('__pb_font')) return {skipped: true};
+  window.__pbDirty = false;
   const cv = document.createElement('canvas').getContext('2d');
   cv.font = "100px 'Liberation Mono', 'DejaVu Sans Mono', monospace";
   const adv = cv.measureText('M').width / 100;
@@ -61,14 +82,43 @@ NORMALIZE_JS = r"""
       n++;
     } catch (e) {}
   }
+  window.__pbDirty = false;   // our own style edits must not count as page mutations
+  window.__pbCache = null;
   return {adv, fs1, n};
 }
 """
 
 EXTRACT_JS = r"""
 ([cw, ch, wantFields]) => {
-  const words = [], links = [], fields = [];
   const vw = window.innerWidth, vh = window.innerHeight;
+  const ae0 = document.activeElement;
+  const editable0 = !!ae0 && (ae0.tagName === 'INPUT' || ae0.tagName === 'TEXTAREA' || ae0.isContentEditable || ae0.tagName === 'SELECT');
+  const sx = window.scrollX, sy = window.scrollY;
+  const M = vh;   // extra margin collected above/below so small scrolls are a pure translate
+  const key = [vw, vh, wantFields, editable0].join('|');
+  const C = window.__pbCache;
+  if (C && !window.__pbDirty && C.key === key && C.ae === ae0 && Math.abs(sy - C.sy) <= M && sx === C.sx) {
+    const dy = C.sy - sy;
+    const shift = a => { const out = []; for (const w of a) { const y = w.y + dy; if (y + w.h >= 0 && y <= vh) out.push(Object.assign({}, w, {y})); } return out; };
+    const shiftW = a => { const out = []; for (const w of a) { const y = w[1] + dy; if (y + w[3] >= 0 && y <= vh) { const c = w.slice(); c[1] = y; out.push(c); } } return out; };
+    let caret = null;
+    if (editable0) { const r = ae0.getBoundingClientRect(); caret = {x: r.left, y: r.top, w: r.width, h: r.height}; }
+    return {words: shiftW(C.words), palette: C.palette, links: shift(C.links), fields: shift(C.fields), scrollY: sy, scrollX: sx, docH: document.documentElement.scrollHeight, vh, editable: editable0, caret, cached: true};
+  }
+  const words = [], links = [], fields = [];
+  const palette = [], palIdx = new Map();
+  const pal = c => { let i = palIdx.get(c); if (i === undefined) { i = palette.length; palette.push(c); palIdx.set(c, i); } return i; };
+  const inWindow = r => !(r.bottom < -M || r.top > vh + M || r.right < 0 || r.left > vw || r.width === 0 || r.height === 0);
+  const onScreen = r => !(r.bottom < 0 || r.top > vh);
+  const hitCache = new Map();   // one elementFromPoint per (text node, line) instead of per word
+  const occluded = (n, p, r) => {
+    const k = (r.top | 0);
+    let m = hitCache.get(n); if (!m) { m = new Map(); hitCache.set(n, m); }
+    if (m.has(k)) return m.get(k);
+    const hit = document.elementFromPoint(Math.min(vw - 1, r.left + Math.min(r.width, cw) / 2), Math.min(vh - 1, r.top + r.height / 2));
+    const v = !hit || !p.contains(hit);
+    m.set(k, v); return v;
+  };
   const visible = r => !(r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw || r.width === 0 || r.height === 0);
   function walkText(root) {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
@@ -107,12 +157,11 @@ EXTRACT_JS = r"""
         const full = range.getBoundingClientRect().width || 1;
         for (let i = 0; i < rects.length; i++) {
           const r = rects[i];
-          if (!visible(r)) { continue; }
-          const hit = document.elementFromPoint(Math.min(vw - 1, r.left + Math.min(r.width, cw) / 2), Math.min(vh - 1, r.top + r.height / 2));
-          if (!hit || !p.contains(hit)) continue;
+          if (!inWindow(r)) { continue; }
+          if (onScreen(r) && occluded(n, p, r)) continue;
           let cnt = (i === rects.length - 1) ? total - used : Math.max(1, Math.round(total * r.width / full));
           cnt = Math.min(cnt, total - used);
-          words.push({x: r.left, y: r.top, w: r.width, h: r.height, t: m[0].substr(used, cnt), c: color, b: bold, i: italic, link: !!a, hl, bbg: blockBg});
+          words.push([r.left, r.top, r.width, r.height, m[0].substr(used, cnt), pal(color), (bold ? 1 : 0) | (italic ? 2 : 0) | (a ? 4 : 0) | (hl ? 8 : 0), pal(blockBg)]);
           used += cnt;
         }
       }
@@ -128,16 +177,18 @@ EXTRACT_JS = r"""
   const clickable = 'a[href], button, [role="button"], [role="link"], [role="tab"], [role="menuitem"], input[type="submit"], input[type="button"], summary, [onclick], select';
   document.querySelectorAll(clickable).forEach(a => {
     const r = a.getBoundingClientRect();
-    if (!visible(r)) return;
+    if (!inWindow(r)) return;
     const cs = getComputedStyle(a); if (cs.visibility === 'hidden' || cs.display === 'none') return;
-    const hit = document.elementFromPoint(Math.min(vw - 1, r.left + Math.min(r.width / 2, 6)), Math.min(vh - 1, r.top + r.height / 2));
-    if (!hit || !(a.contains(hit) || hit.contains(a))) return;
+    if (onScreen(r)) {
+      const hit = document.elementFromPoint(Math.min(vw - 1, r.left + Math.min(r.width / 2, 6)), Math.min(vh - 1, r.top + r.height / 2));
+      if (!hit || !(a.contains(hit) || hit.contains(a))) return;
+    }
     links.push({x: r.left, y: r.top, w: r.width, h: r.height, href: a.href || '', text: (a.innerText || a.getAttribute('aria-label') || a.title || '').trim().slice(0, 80)});
   });
   if (wantFields) {
     document.querySelectorAll('input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=checkbox]):not([type=radio]), textarea, [contenteditable="true"], select').forEach(el => {
       const r = el.getBoundingClientRect();
-      if (!visible(r)) return;
+      if (!inWindow(r)) return;
       const cs = getComputedStyle(el); if (cs.visibility === 'hidden' || cs.display === 'none') return;
       const val = el.tagName === 'SELECT' ? (el.selectedOptions[0] ? el.selectedOptions[0].text : '') : (el.value !== undefined ? el.value : el.innerText);
       fields.push({x: r.left, y: r.top, w: r.width, h: r.height, value: val || '', placeholder: el.placeholder || el.getAttribute('aria-label') || '', focused: document.activeElement === el, type: el.type || el.tagName.toLowerCase(), c: cs.color, bg: cs.backgroundColor});
@@ -147,7 +198,10 @@ EXTRACT_JS = r"""
   const editable = !!ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable || ae.tagName === 'SELECT');
   let caret = null;
   if (editable) { const r = ae.getBoundingClientRect(); caret = {x: r.left, y: r.top, w: r.width, h: r.height}; }
-  return {words, links, fields, scrollY: window.scrollY, scrollX: window.scrollX, docH: document.documentElement.scrollHeight, vh, editable, caret};
+  window.__pbCache = {key, ae, sx, sy, words, palette, links, fields};
+  window.__pbDirty = false;
+  const clip = a => a.filter(w => w.y + w.h >= 0 && w.y <= vh);
+  return {words: words.filter(w => w[1] + w[3] >= 0 && w[1] <= vh), palette, links: clip(links), fields: clip(fields), scrollY: sy, scrollX: sx, docH: document.documentElement.scrollHeight, vh, editable, caret, cached: false};
 }
 """
 
@@ -574,29 +628,19 @@ class Tab:
                 pass
         return out
 
+    hide_text = True   # text is drawn by us, so the page keeps its text transparent permanently
+
     def normalize(self, frames=None) -> None:
         for fr, _ in (frames or self.frames()):
             try:
-                fr.evaluate(NORMALIZE_JS, [CELL_W, CELL_H])
+                fr.evaluate(NORMALIZE_JS, [CELL_W, CELL_H, Tab.hide_text, Frame.strip_highlights])
             except Exception:
                 pass
 
     def screenshot_textless(self, frames=None) -> Image.Image:
-        frames = frames or self.frames()
-        tags = []
-        for fr, _ in frames:
-            try:
-                tags.append((fr, fr.add_style_tag(content=HIDE_TEXT_CSS + (HIDE_HL_CSS if Frame.strip_highlights else ""))))
-            except Exception:
-                pass
-        try:
-            png = self.page.screenshot(type="jpeg", quality=80)
-        finally:
-            for fr, tag in tags:
-                try:
-                    fr.evaluate("el => el.remove()", tag)
-                except Exception:
-                    pass
+        """Page pixels without text.  The text-hiding style is persistent (see
+        NORMALIZE_JS), so this is a plain screenshot."""
+        png = self.page.screenshot(type="jpeg", quality=80)
         return Image.open(io.BytesIO(png)).convert("RGB")
 
     def extract(self, frames=None, want_fields: bool = True) -> dict:
@@ -608,6 +652,10 @@ class Tab:
                 d = fr.evaluate(EXTRACT_JS, [CELL_W, CELL_H, want_fields])
             except Exception:
                 continue
+            pal = d.get("palette", [])
+            d["words"] = [{"x": a[0], "y": a[1], "w": a[2], "h": a[3], "t": a[4], "c": pal[a[5]],
+                           "b": bool(a[6] & 1), "i": bool(a[6] & 2), "link": bool(a[6] & 4), "hl": bool(a[6] & 8),
+                           "bbg": pal[a[7]]} for a in d["words"]]
             for lst in (d["words"], d["links"], d["fields"]):
                 for w in lst:
                     w["x"] += ox; w["y"] += oy
